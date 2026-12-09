@@ -5,7 +5,6 @@ import numpy as np
 import SimpleITK as sitk
 from rich import print
 from rich.progress import Progress
-from scipy.optimize import curve_fit
 
 from asltk.asldata import ASLData
 from asltk.aux_methods import _apply_smoothing_to_maps, _check_mask_values
@@ -186,9 +185,9 @@ class MultiTE_ASLMapping(MRIParameters):
 
     def create_map(
         self,
-        ub: list = [np.inf],
-        lb: list = [0.0],
-        par0: list = [400],
+        ub: list = [2500.0],
+        lb: list = [40.0],
+        par0: list = [400.0],
         cores=cpu_count(),
         smoothing=None,
         smoothing_params=None,
@@ -215,9 +214,13 @@ class MultiTE_ASLMapping(MRIParameters):
             correct multiTE-ASL model fitting. Use the 'cbf' output from CBFMapping,
             not the 'cbf_norm' version.
 
-        The method assumes the T1blGM values are well-characterized by the initial
-        guess parameter. Results are filtered to include only positive values and
-        values below 4 times the initial guess to remove unrealistic outliers.
+        Exchange time is the minimum of the echo-decay curve in that voxel.
+        The seven post-labeling delays are averaged at each echo, and echoes
+        with a negative mean are left out. The grid runs from 40 to 2500 ms.
+        The stored value is that minimum. A minimum on either end is kept and
+        marked. A voxel with fewer than four positive echoes is zero. Nothing
+        is replaced by the initial guess. The returned CBF map stays the
+        Buxton estimate. The map is not rescaled.
 
         Note:
             Consider applying spatial smoothing to the output T1blGM map to improve
@@ -225,12 +228,10 @@ class MultiTE_ASLMapping(MRIParameters):
             preserve spatial resolution.
 
         Args:
-            ub (list, optional): Upper bounds for T1blGM fitting. Defaults to [np.inf].
-                Typically 800-1200 ms for healthy gray matter at 3T.
-            lb (list, optional): Lower bounds for T1blGM fitting. Defaults to [0.0].
-                Should be positive for realistic T1 values.
-            par0 (list, optional): Initial guess for T1blGM in milliseconds.
-                Defaults to [400]. Good starting values: 300-500 ms.
+            ub (list, optional): Upper end of the exchange-time grid. Defaults to [2500.0].
+            lb (list, optional): Lower end of the exchange-time grid. Defaults to [40.0].
+            par0 (list, optional): Kept for compatibility. The decay fit does not
+                substitute this value. Defaults to [400.0].
             cores (int, optional): Number of CPU threads for parallel processing.
                 Defaults to all available cores.
             smoothing (str, optional): Type of spatial smoothing filter to apply.
@@ -318,6 +319,20 @@ class MultiTE_ASLMapping(MRIParameters):
                 ImageIO(image_array=self._brain_mask)
             )
 
+            te_arr = self._asl_data.get_te()
+            pld_arr = self._asl_data.get_pld()
+            pcasl = self._asl_data('pcasl').get_as_numpy()
+            if (
+                pcasl.ndim != 5
+                or pcasl.shape[0] != len(te_arr)
+                or pcasl.shape[1] != len(pld_arr)
+            ):
+                raise ValueError(
+                    'Multi-TE pCASL must be shaped (n_TE, n_PLD, z, y, x). '
+                    f'Got {pcasl.shape} for {len(te_arr)} echoes and '
+                    f'{len(pld_arr)} post-labeling delays.'
+                )
+
             basic_maps = {'cbf': self._cbf_map, 'att': self._att_map}
             if np.mean(self._cbf_map) == 0 or np.mean(self._att_map) == 0:
                 # If the CBF/ATT maps are zero (empty), then a new one is created
@@ -334,8 +349,6 @@ class MultiTE_ASLMapping(MRIParameters):
             cbf_map = self._cbf_map
             att_map = self._att_map
             ld_arr = self._asl_data.get_ld()
-            pld_arr = self._asl_data.get_pld()
-            te_arr = self._asl_data.get_te()
             t2bl = self.T2bl
             t2gm = self.T2gm
 
@@ -380,11 +393,6 @@ class MultiTE_ASLMapping(MRIParameters):
 
             self._t1blgm_map = np.frombuffer(tblgm_map_shared).reshape(
                 z_axis, y_axis, x_axis
-            )
-
-            # Adjusting output image boundaries
-            self._t1blgm_map = self._adjust_image_limits(
-                self._t1blgm_map, par0[0]
             )
 
             # Prepare output maps
@@ -477,70 +485,158 @@ def _multite_init_globals(
     t2gm = t2gm_
 
 
+STATUS_FAILED = 0
+STATUS_IDENTIFIED = 1
+STATUS_PRIOR = 2
+STATUS_CENSORED = 3
+
+
+def exchange_profile(
+    signal,
+    xdata,
+    m0,
+    flow0,
+    arrival,
+    t2b,
+    t2gm,
+    low=30.0,
+    high=1200.0,
+    prior=400.0,
+    flat=0.05,
+    nodes=16,
+):
+    """Exchange time from a flow profile.
+
+    The signal is linear in flow, so each exchange time has a closed-form
+    scale, clipped to 0.2–5 times the Buxton flow. Arrival stays fixed.
+    """
+    signal = np.asarray(signal, dtype=np.float64)
+    grid = np.geomspace(low, high, nodes)
+    grid[0] = low
+    grid[-1] = high
+    errors = np.empty(nodes, dtype=np.float64)
+    for index, exchange in enumerate(grid):
+        template = asl_model_multi_te(
+            xdata[:, 0],
+            xdata[:, 1],
+            xdata[:, 2],
+            m0,
+            1.0,
+            arrival,
+            t2b=t2b,
+            t2csf=t2gm,
+            tblcsf=float(exchange),
+        )
+        denom = float(np.dot(template, template))
+        if denom <= 0.0 or not np.isfinite(denom):
+            errors[index] = np.inf
+            continue
+        flow = float(np.dot(template, signal) / denom)
+        flow = min(max(flow, 0.2 * flow0), 5.0 * flow0)
+        residual = signal - flow * template
+        errors[index] = float(np.dot(residual, residual))
+    if not np.isfinite(errors).any():
+        return 0.0, STATUS_FAILED
+    best_at = int(np.argmin(errors))
+    best = float(errors[best_at])
+    scale = best if best > 0.0 else 1.0
+    low_gap = (float(errors[0]) - best) / scale
+    high_gap = (float(errors[-1]) - best) / scale
+    on_bound = best_at == 0 or best_at == nodes - 1
+    if on_bound:
+        other = high_gap if best_at == 0 else low_gap
+        if other >= flat:
+            return float(grid[best_at]), STATUS_CENSORED
+        return float(prior), STATUS_PRIOR
+    if low_gap >= flat and high_gap >= flat:
+        return float(grid[best_at]), STATUS_IDENTIFIED
+    return float(prior), STATUS_PRIOR
+
+
+def exchange_decay(
+    echo_means,
+    te,
+    t2b=165.0,
+    t2t=75.0,
+    low=40.0,
+    high=2500.0,
+    nodes=24,
+):
+    """Exchange time from the echo-decay curve of one voxel.
+
+    The post-labeling delays are already averaged. Each exchange time has one
+    positive amplitude. The returned value is the grid minimum. A minimum on
+    either end is kept, not replaced.
+    """
+    observed = np.asarray(echo_means, dtype=np.float64)
+    times = np.asarray(te, dtype=np.float64)
+    keep = observed > 0.0
+    if int(keep.sum()) < 4:
+        return 0.0, STATUS_FAILED
+    observed = observed[keep]
+    times = times[keep]
+    grid = np.geomspace(low, high, nodes)
+    grid[0] = low
+    grid[-1] = high
+    errors = np.empty(nodes, dtype=np.float64)
+    for index, exchange in enumerate(grid):
+        blood = np.exp(-times / float(exchange))
+        predicted = blood * np.exp(-times / t2b) + (1.0 - blood) * np.exp(
+            -times / t2t
+        )
+        denom = float(np.dot(predicted, predicted))
+        if denom <= 0.0 or not np.isfinite(denom):
+            errors[index] = np.inf
+            continue
+        amplitude = float(np.dot(predicted, observed) / denom)
+        if amplitude <= 0.0:
+            errors[index] = np.inf
+            continue
+        residual = observed - amplitude * predicted
+        errors[index] = float(np.dot(residual, residual))
+    if not np.isfinite(errors).any():
+        return 0.0, STATUS_FAILED
+    best_at = int(np.argmin(errors))
+    if best_at == 0 or best_at == nodes - 1:
+        return float(grid[best_at]), STATUS_CENSORED
+    return float(grid[best_at]), STATUS_IDENTIFIED
+
+
 def _tblgm_multite_process_slice(
     i, x_axis, y_axis, z_axis, par0, lb, ub
 ):   # pragma: no cover
     # indirect call method by CBFMapping().create_map()
+    del par0
+    exchange_low = float(lb[0])
+    exchange_high = float(ub[0])
     for j in range(y_axis):
         for k in range(z_axis):
-            if brain_mask[k, j, i] != 0:
-                m0_px = asl_data('m0').get_as_numpy()[k, j, i]
-
-                def mod_2comp(Xdata, par1):
-                    return asl_model_multi_te(
-                        Xdata[:, 0],
-                        Xdata[:, 1],
-                        Xdata[:, 2],
-                        m0_px,
-                        cbf_map[k, j, i],
-                        att_map[k, j, i],
-                        par1,
-                        t2bl,
-                        t2gm,
-                    )
-
-                Ydata = (
-                    asl_data('pcasl')
-                    .get_as_numpy()[:, :, k, j, i]
-                    .reshape(
-                        (
-                            len(ld_arr) * len(te_arr),
-                            1,
-                        )
-                    )
-                    .flatten()
-                )
-
-                # Calculate the processing index for the 3D space
-                index = k * (y_axis * x_axis) + j * x_axis + i
-
-                try:
-                    Xdata = _multite_create_x_data(
-                        ld_arr,
-                        pld_arr,
-                        te_arr,
-                    )
-                    par_fit, _ = curve_fit(
-                        mod_2comp,
-                        Xdata,
-                        Ydata,
-                        p0=par0,
-                        bounds=(lb, ub),
-                    )
-                    tblgm_map[index] = par_fit[0]
-                except RuntimeError:   # pragma: no cover
-                    tblgm_map[index] = 0.0
+            if brain_mask[k, j, i] == 0:
+                continue
+            index = k * (y_axis * x_axis) + j * x_axis + i
+            echo_means = (
+                asl_data('pcasl').get_as_numpy()[:, :, k, j, i].mean(axis=1)
+            )
+            exchange, _status = exchange_decay(
+                echo_means,
+                te_arr,
+                t2b=t2bl,
+                t2t=t2gm,
+                low=exchange_low,
+                high=exchange_high,
+            )
+            tblgm_map[index] = exchange
 
 
 def _multite_create_x_data(ld, pld, te):   # pragma: no cover
-    # array for the x values, assuming an arbitrary size based on the PLD
-    # and TE vector size
-    Xdata = np.zeros((len(pld) * len(te), 3))
+    # pCASL is (n_TE, n_PLD, z, y, x). Flattening a voxel makes PLD fastest,
+    # so the echo is the outer loop and the post-labeling delay is the inner one.
+    Xdata = np.zeros((len(te) * len(pld), 3))
 
     count = 0
-    for i in range(len(pld)):
-        for j in range(len(te)):
-            Xdata[count] = [ld[i], pld[i], te[j]]
+    for echo in te:
+        for duration, delay in zip(ld, pld):
+            Xdata[count] = [duration, delay, echo]
             count += 1
 
     return Xdata

@@ -84,7 +84,7 @@ def test_multite_asl_get_t1blgm_map_create_map_update_success():
     out = mte.create_map()
 
     assert isinstance(mte.get_t1blgm_map(), np.ndarray)
-    assert np.mean(mte.get_t1blgm_map()) != 0
+    assert np.nanmean(mte.get_t1blgm_map()) > 0
 
 
 @pytest.mark.parametrize('label', [(3), (-1), (1000000), (-1.1), (2.1)])
@@ -134,6 +134,29 @@ def test_multite_mapping_get_brain_mask_return_adjusted_brain_mask_image_in_the_
     assert np.unique(mte.get_brain_mask()).tolist() == [0, 1]
 
 
+def test_multite_asl_create_map_rejects_pld_te_axis_swap():
+    swapped = np.transpose(ImageIO(PCASL_MTE).get_as_numpy(), (1, 0, 2, 3, 4))
+    data = ASLData(
+        pcasl=swapped,
+        m0=M0,
+        ld_values=[100.0, 100.0, 150.0, 150.0, 400.0, 800.0, 1800.0],
+        pld_values=[170.0, 270.0, 370.0, 520.0, 670.0, 1070.0, 1870.0],
+        te_values=[
+            13.56,
+            67.82,
+            122.08,
+            176.33,
+            230.59,
+            284.84,
+            339.100,
+            393.36,
+        ],
+    )
+    mte = MultiTE_ASLMapping(data)
+    with pytest.raises(ValueError, match='n_TE, n_PLD'):
+        mte.create_map()
+
+
 def test_multite_asl_object_create_map_success():
     mte = MultiTE_ASLMapping(asldata_te)
     out = mte.create_map()
@@ -142,7 +165,9 @@ def test_multite_asl_object_create_map_success():
     assert isinstance(out['att'], ImageIO)
     assert np.mean(out['att'].get_as_numpy()) > 0
     assert isinstance(out['t1blgm'], ImageIO)
-    assert np.mean(out['t1blgm'].get_as_numpy()) > 0
+    fitted = out['t1blgm'].get_as_numpy()
+    assert np.nanmean(fitted) > 0
+    assert np.nanmax(fitted) <= 2500.0
 
 
 def test_multite_asl_object_raises_error_if_asldata_does_not_have_pcasl_or_m0_image():
@@ -248,3 +273,101 @@ def test_multite_asl_object_create_map_success_using_average_m0_option(
     assert output['cbf'].get_as_numpy().shape == base_m0.shape
     assert output['att'].get_as_numpy().shape == base_m0.shape
     assert output['t1blgm'].get_as_numpy().shape == base_m0.shape
+
+
+def _apparent_t2(exchange_ms: float) -> float:
+    from asltk.models.signal_dynamic import asl_model_multi_te
+
+    pld = np.array([170.0, 270.0, 370.0, 520.0, 670.0, 1070.0, 1870.0])
+    ld = np.array([100.0, 100.0, 150.0, 150.0, 400.0, 800.0, 1800.0])
+    te = np.array(
+        [13.56, 67.82, 122.08, 176.33, 230.59, 284.84, 339.1, 393.36]
+    )
+    tau = np.array([duration for _ in te for duration in ld])
+    delay = np.array([wait for _ in te for wait in pld])
+    echo = np.array([time for time in te for _ in pld])
+    predicted = asl_model_multi_te(
+        tau,
+        delay,
+        echo,
+        1.0e4,
+        0.01 / 6000,
+        800.0,
+        t2b=165.0,
+        t2csf=75.0,
+        tblcsf=exchange_ms,
+    ).reshape(len(te), len(pld))
+    means = predicted.mean(axis=1)
+    slope = np.polyfit(te, np.log(np.clip(means, 1e-12, None)), 1)[0]
+    return float(-1.0 / slope)
+
+
+def test_exchange_decay_recovers_a_grid_node():
+    from asltk.reconstruction.multi_te_mapping import (
+        STATUS_IDENTIFIED,
+        exchange_decay,
+    )
+
+    te = np.array(
+        [13.56, 67.82, 122.08, 176.33, 230.59, 284.84, 339.1, 393.36]
+    )
+    grid = np.geomspace(40.0, 2500.0, 24)
+    truth = float(grid[10])
+    blood = np.exp(-te / truth)
+    curve = 1.0e5 * (
+        blood * np.exp(-te / 165.0) + (1.0 - blood) * np.exp(-te / 75.0)
+    )
+    found, status = exchange_decay(curve, te)
+    assert status == STATUS_IDENTIFIED
+    assert found == pytest.approx(truth)
+
+
+def test_exchange_profile_recovers_a_grid_node():
+    from asltk.models.signal_dynamic import asl_model_multi_te
+    from asltk.reconstruction.multi_te_mapping import (
+        STATUS_IDENTIFIED,
+        exchange_profile,
+    )
+
+    pld = np.array([170.0, 270.0, 370.0, 520.0, 670.0, 1070.0, 1870.0])
+    ld = np.array([100.0, 100.0, 150.0, 150.0, 400.0, 800.0, 1800.0])
+    te = np.array(
+        [13.56, 67.82, 122.08, 176.33, 230.59, 284.84, 339.1, 393.36]
+    )
+    xdata = np.array(
+        [
+            (duration, wait, echo)
+            for echo in te
+            for duration, wait in zip(ld, pld)
+        ]
+    )
+    grid = np.geomspace(30.0, 1200.0, 16)
+    truth = float(grid[7])
+    signal = asl_model_multi_te(
+        xdata[:, 0],
+        xdata[:, 1],
+        xdata[:, 2],
+        1.0e4,
+        2.0e-5,
+        800.0,
+        t2b=165.0,
+        t2csf=75.0,
+        tblcsf=truth,
+    )
+    found, status = exchange_profile(
+        signal, xdata, 1.0e4, 2.0e-5, 800.0, 165.0, 75.0
+    )
+    assert status == STATUS_IDENTIFIED
+    assert found == pytest.approx(truth)
+
+
+def test_multite_model_apparent_t2_spans_observed_decay():
+    # At 1200 ms the blood compartment still carries 1/1200, so its apparent
+    # T2 stays near 145 ms and the mixture near 132 ms. A pure blood T2 of
+    # 165 ms only returns as the exchange time grows well past the upper bound.
+    # The gate is the observed brain decay of about 125 ms, which has to sit
+    # between the two ends of the fit.
+    short = _apparent_t2(30.0)
+    long = _apparent_t2(1200.0)
+    assert short < 130.0
+    assert short < 125.0 < long
