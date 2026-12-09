@@ -130,11 +130,13 @@ def asl_model_multi_te(
     Returns:
         (nd.ndarray): The magnetization values for T1-Blood-GM
     """
-    t1bp = 1 / ((1 / t1b) + (1 / tblcsf))
-    t1csfp = 1 / ((1 / t1csf) + (1 / tblcsf))
-
-    t2bp = 1 / ((1 / t2b) + (1 / tblcsf))
-    t2csfp = 1 / ((1 / t2csf) + (1 / tblcsf))
+    # Label that moves into tissue leaves blood. The apparent relaxation
+    # rate of each compartment is the intrinsic rate plus the exchange rate.
+    exchange_rate = 1.0 / tblcsf
+    t1bp = 1.0 / (1.0 / t1b + exchange_rate)
+    t1csfp = 1.0 / (1.0 / t1csf + exchange_rate)
+    t2bp = 1.0 / (1.0 / t2b + exchange_rate)
+    t2csfp = 1.0 / (1.0 / t2csf + exchange_rate)
 
     t = np.add(tau, w).tolist()
 
